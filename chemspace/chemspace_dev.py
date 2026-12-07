@@ -10,7 +10,9 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import numpy as np
 import requests
 import simplejson as json
-from scipy.spatial import distance
+from scipy import sparse
+from scipy.sparse.linalg import cg
+from scipy.spatial import Delaunay, distance
 from sklearn import decomposition, manifold, metrics, preprocessing
 from sklearn.utils import check_random_state
 from sklearn.impute import SimpleImputer
@@ -236,14 +238,79 @@ def _scaffold_worker(item):
     return index, scaffold_smiles
 
 
-def sfdp_layout_mst(igraph_graph):
+def _cg(A, b, x0, maxiter):
+    try:  # scipy >= 1.12
+        return cg(A, b, x0=x0, rtol=1e-2, maxiter=maxiter)[0]
+    except TypeError:
+        return cg(A, b, x0=x0, tol=1e-2, maxiter=maxiter)[0]
+
+
+def triangle_smoothing(pos, edges, maxit=50, tol=1e-3, power=0.5):
+    """Python port of Graphviz sfdp `smoothing=triangle` (TriangleSmoother).
+
+    Stress majorization over the union of the graph edges and the Delaunay
+    triangulation of the current positions. The target length of each edge
+    is its current length ** power (globally rescaled), so long gaps shrink and
+    tight clumps expand, which evens out the node density.
+    """
+    x = np.asarray(pos, dtype=float)
+    n = len(x)
+    if n <= 2:
+        return x
+    pairs = set()
+    if n >= 3:
+        try:
+            for s in Delaunay(x).simplices:
+                for a, b in ((s[0], s[1]), (s[1], s[2]), (s[0], s[2])):
+                    pairs.add((min(a, b), max(a, b)))
+        except Exception:
+            pass  # collinear points etc.
+    for a, b in edges:
+        if a != b:
+            pairs.add((min(a, b), max(a, b)))
+    I, J = np.array(sorted(pairs)).T
+    dist = np.maximum(np.linalg.norm(x[I] - x[J], axis=1), 1e-8)
+    t = dist ** power
+    w = 1.0 / t**2
+    t *= (w * t * dist).sum() / (w * t * t).sum()  # keep overall scale
+    w = 1.0 / t**2
+
+    def laplacian(vals):
+        M = sparse.coo_matrix((np.r_[-vals, -vals], (np.r_[I, J], np.r_[J, I])), shape=(n, n)).tocsr()
+        return M - sparse.diags(np.asarray(M.sum(axis=1)).ravel())
+
+    Lw = laplacian(w) + sparse.identity(n) * 1e-9 * w.mean()
+    for _ in range(maxit):
+        cur = np.maximum(np.linalg.norm(x[I] - x[J], axis=1), 1e-8)
+        rhs = laplacian(w * t / cur) @ x
+        y = np.column_stack([_cg(Lw, rhs[:, k], x[:, k], max(10, int(np.sqrt(n)))) for k in range(x.shape[1])])
+        y += x.mean(axis=0) - y.mean(axis=0)
+        diff = np.linalg.norm(y - x) / max(np.linalg.norm(x), 1e-12)
+        x = y
+        if diff < tol:
+            break
+    return x
+
+
+def sfdp_layout_mst(igraph_graph, smoothing=True, smoothing_power=0.5):
     """
     Compute a layout for an MST using Graphviz's sfdp.
+
+    Graphviz's own ``smoothing=triangle`` only works in builds linked against
+    GTS and is silently skipped otherwise, leaving dense clumps. The same
+    post-processing is therefore done in Python (:func:`triangle_smoothing`),
+    so the result does not depend on how Graphviz was built.
 
     Parameters
     ----------
     igraph_graph : igraph.Graph
         The MST graph.
+    smoothing : bool
+        Apply triangle smoothing to spread the nodes evenly.
+    smoothing_power : float
+        Exponent of the smoothing target lengths; lower values spread
+        clumps more strongly (0.6 is Graphviz's constant, 0.5 matches its
+        visual result most closely).
 
     Returns
     -------
@@ -257,18 +324,13 @@ def sfdp_layout_mst(igraph_graph):
         print("Calculating sfdp (MST) layout...")
 
         A = pgv.AGraph(tmpfile.name)
-        A.graph_attr.update(
-            {
-                "splines": "true",
-                "smoothing": "triangle",
-            }
-        )
+        # no Graphviz smoothing (done below) and no edge routing (only node
+        # positions are used)
+        A.graph_attr.pop("smoothing", None)
+        A.graph_attr.pop("splines", None)
 
         print("Computing layout...")
-        try:
-            A.layout(prog="sfdp")
-        except Exception:
-            A.layout(prog="sfdp", args="-Gsplines=true -Gsmoothing=triangle")
+        A.layout(prog="sfdp")
 
         for node in A.nodes():
             if "pos" not in node.attr:
@@ -276,8 +338,19 @@ def sfdp_layout_mst(igraph_graph):
             x, y = map(float, node.attr["pos"].split(","))
             coords[int(node)] = (x, y)
 
-        print("Layout done...")
+    if smoothing and len(coords) > 2:
+        print("Triangle smoothing...")
+        keys = list(coords.keys())
+        key2row = {k: i for i, k in enumerate(keys)}
+        edges = [
+            (key2row[u], key2row[v])
+            for u, v in igraph_graph.get_edgelist()
+            if u in key2row and v in key2row
+        ]
+        smoothed = triangle_smoothing([coords[k] for k in keys], edges, power=smoothing_power)
+        coords = {k: (float(smoothed[i][0]), float(smoothed[i][1])) for i, k in enumerate(keys)}
 
+    print("Layout done...")
     return coords
 
 
