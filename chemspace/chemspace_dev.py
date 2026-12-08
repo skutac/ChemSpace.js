@@ -103,8 +103,21 @@ PROP2LABEL = {
     "qed": "QED",
 }
 
+class _FuncFingerprintGenerator:
+    """Adapter giving plain RDKit fingerprint functions the
+    rdFingerprintGenerator-style .GetFingerprint(mol) interface used below."""
+
+    def __init__(self, func):
+        self._func = func
+
+    def GetFingerprint(self, mol):
+        return self._func(mol)
+
+
 FP2FNC = {
-    "maccs": lambda rdmol: AllChem.GetMACCSKeysFingerprint(rdmol),
+    # fixed: a plain lambda has no .GetFingerprint() and crashed when
+    # the MACCS fingerprint was selected
+    "maccs": _FuncFingerprintGenerator(AllChem.GetMACCSKeysFingerprint),
     "torsion": rdFingerprintGenerator.GetTopologicalTorsionGenerator(fpSize=1024),
     "atompairs": rdFingerprintGenerator.GetAtomPairGenerator(fpSize=1024),
     "ecfp4": rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=1024),
@@ -1007,9 +1020,10 @@ class ChemSpace:
         return coords
 
     def _pca50(self, data):
-        print("Calculating PCA [50 components]...")
+        n_components = min(50, len(data), len(data[0]))
+        print(f"Calculating PCA [{n_components} components]...")
         pca = decomposition.PCA(
-            n_components=50 if len(data[0]) > 50 else len(data[0]), svd_solver="full"
+            n_components=n_components, svd_solver="full"
         )
         self.pca50 = pca.fit_transform(data)
         return self.pca50
