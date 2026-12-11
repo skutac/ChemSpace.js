@@ -176,28 +176,16 @@ METHODS = {
         "dim_label": "NN",
     },
     "mst": {
-        "dm": True,
+        "dm": False,
         "edges": True,
         "label": "Minimum Spanning Tree",
         "dim_label": "MST",
     },
-    "mst_knn": {
-        "dm": False,
-        "edges": True,
-        "label": "Approximate MST (kNN graph)",
-        "dim_label": "MST-kNN",
-    },
     "mst_scaffolds": {
-        "dm": True,
+        "dm": False,
         "edges": True,
         "label": "Minimum Scaffold Spanning Tree",
         "dim_label": "Scaffold MST",
-    },
-    "mst_scaffolds_knn": {
-        "dm": False,
-        "edges": True,
-        "label": "Approximate Scaffold MST (kNN graph)",
-        "dim_label": "Scaffold MST-kNN",
     },
 }
 
@@ -1096,44 +1084,20 @@ class ChemSpace:
         return coords
 
     def _mst(self, data, **kwargs):
-        # edges = []
-        only_edges = []
-        weights = []
-
-        for i, e in enumerate(self.edges):
-            # edges.append((e[0], e[1], 1 - self.edges_weights[i]))
-            only_edges.append((e[0], e[1]))
-            weights.append(1 - self.edges_weights[i])
-
-        g = igraph.Graph(edges=only_edges, directed=False)
-        g.es["weight"] = weights
-
-        mst = g.spanning_tree(weights=g.es["weight"], return_tree=True)
-        coords = sfdp_layout_mst(mst)
-
-        for i, indexes in enumerate(mst.get_edgelist()):
-            self.index2edges[indexes[0]][indexes[1]] = round(
-                self.dist_matrix[indexes[0]][indexes[1]], 2
-            )
-
-        return coords
-
-    def _mst_knn(self, data, **kwargs):
         """Approximate minimum spanning tree built on an approximate k-NN graph.
 
-        Instead of the full N x N distance matrix (O(N^2) memory) used by
-        :meth:`_mst`, the neighbourhood graph is computed with NN-Descent
-        (the same approximate nearest-neighbour search UMAP uses internally)
-        on sparse fingerprints using the Jaccard (Tanimoto) metric - O(N*k)
-        memory and roughly O(N^1.2) time, which makes the method applicable
-        to large compound sets (~100k compounds).
+        Instead of a full N x N distance matrix (O(N^2) memory), the
+        neighbourhood graph is computed with NN-Descent (the same approximate
+        nearest-neighbour search UMAP uses internally) on sparse fingerprints
+        using the Jaccard (Tanimoto) metric - O(N*k) memory and roughly
+        O(N^1.2) time, which makes the method applicable to large compound
+        sets (~100k compounds).
 
         The spanning tree is computed on the k-NN graph and disconnected
         components are bridged by a second-level MST computed between
         component representatives (their highest-degree vertices, using
         exact pairwise Tanimoto similarities), so the result is always a
-        single tree. The 2D layout of the tree is computed with Graphviz
-        sfdp, the same way as in :meth:`_mst`.
+        single tree. The 2D layout of the tree is computed with Graphviz sfdp.
 
         Note: the k-NN graph does not necessarily contain all edges of the
         exact MST, hence the resulting tree is an *approximation* of the
@@ -1147,7 +1111,7 @@ class ChemSpace:
 
         if self.metric.lower() not in ["jaccard", "tanimoto"]:
             print(
-                "WARNING: mst_knn supports only the Tanimoto (Jaccard) metric,"
+                "WARNING: mst supports only the Tanimoto (Jaccard) metric,"
                 f" '{self.metric}' requested - using Jaccard."
             )
 
@@ -1267,8 +1231,7 @@ class ChemSpace:
         for (u, v), s in zip(tree_edges, tree_sims):
             self.index2edges[u][v] = round(float(s), 2)
 
-        # 2D layout: sfdp layout of the final (bridged) tree, the same
-        # way as in the original _mst implementation
+        # 2D layout: sfdp layout of the final (bridged) tree
         tree = igraph.Graph(n)
         tree.add_edges(tree_edges)
         tree.es["weight"] = [round(1.0 - float(s), 5) for s in tree_sims]
@@ -1276,59 +1239,14 @@ class ChemSpace:
         return sfdp_layout_mst(tree)
 
     def _mst_scaffolds(self, data, **kwargs):
-        # edges = []
-        only_edges = []
-        weights = []
-        scaffold_index2order = {si: i for i, si in enumerate(self.scaffold_index_order)}
-        identity2value = {0: 0.01}
-
-        print("SCAFFOLD EDGES")
-        for i, e in enumerate(self.edges):
-            weight = 1 - self.edges_weights[i]
-            # edges.append((e[0], e[1], identity2value.get(weight, weight)))
-            only_edges.append((e[0], e[1]))
-            weights.append(identity2value.get(weight, weight))
-
-        if not self.only_scaffolds:
-            print("SCAFFOLD COMPOUNDS EDGES")
-            for i, e in enumerate(self.scaffold_edges):
-                # edges.append((e[0], e[1], 0))
-                only_edges.append((e[0], e[1]))
-                weights.append(1)
-
-        g = igraph.Graph(edges=only_edges, directed=False)
-        g.es["weight"] = weights
-
-        # Compute MST
-        mst = g.spanning_tree(weights=g.es["weight"], return_tree=True)
-        coords = sfdp_layout_mst(mst)
-
-        index2edges = defaultdict(dict)
-        print("Creating index2edges...")
-        for i, ids in enumerate(mst.get_edgelist()):
-            sid1 = scaffold_index2order.get(ids[0], False)
-            value = None
-
-            if sid1:
-                sid2 = scaffold_index2order.get(ids[1], False)
-
-                if sid2:
-                    value = round(self.dist_matrix[sid1][sid2], 2)
-
-            self.index2edges[ids[0]][ids[1]] = value
-
-        return coords
-
-    def _mst_scaffolds_knn(self, data, **kwargs):
         """Approximate minimum spanning tree over Murcko scaffolds, built on
         an approximate k-NN graph.
 
-        Same tree semantics as :meth:`_mst_scaffolds` (a scaffold-scaffold
-        backbone with compounds attached as leaves of their scaffold), but
-        instead of the full S x S scaffold distance matrix the
-        neighbourhood graph between scaffolds is computed with NN-Descent
-        (the same approximate nearest-neighbour search UMAP uses
-        internally) on sparse scaffold fingerprints using the Jaccard
+        The tree consists of a scaffold-scaffold backbone with compounds
+        attached as leaves of their scaffold. Instead of a full S x S scaffold
+        distance matrix, the neighbourhood graph between scaffolds is computed
+        with NN-Descent (the same approximate nearest-neighbour search UMAP
+        uses internally) on sparse scaffold fingerprints using the Jaccard
         (Tanimoto) metric - making the method applicable to large compound
         sets (~100k compounds).
 
@@ -1336,8 +1254,7 @@ class ChemSpace:
         second-level MST computed between component representatives (their
         highest-degree scaffolds, using exact pairwise Tanimoto
         similarities), so the result is always a single tree. The 2D layout
-        of the tree is computed with Graphviz sfdp, the same way as in
-        :meth:`_mst_scaffolds`.
+        of the tree is computed with Graphviz sfdp.
 
         Note: the k-NN graph does not necessarily contain all edges of the
         exact scaffold MST, hence the resulting tree is an *approximation*.
@@ -1349,7 +1266,7 @@ class ChemSpace:
         scaffold_order = list(self.scaffold_index_order)
         n_scaffolds = len(scaffold_order)
         n_all = len(self.index_order)  # compounds + scaffold pseudo-nodes
-        identity2value = {0: 0.01}  # same convention as _mst_scaffolds
+        identity2value = {0: 0.01}  # non-zero weight for identical scaffolds
 
         # graph vertices = positions in the extended index_order
         pos_of_row = np.asarray(
@@ -1520,12 +1437,12 @@ class ChemSpace:
                 print("Components bridged:", round(time.time() - start, 2))
 
         # links: scaffold-scaffold tree edges carry the Tanimoto similarity,
-        # scaffold-compound attachment edges carry None (as in _mst_scaffolds)
+        # while scaffold-compound attachment edges carry no similarity value
         print("Creating index2edges...")
         for (u, v), s in zip(tree_edges, tree_sims):
             self.index2edges[u][v] = round(float(s), 2) if s is not None else None
 
-        # 2D layout: sfdp on the final (bridged) tree, same as _mst_scaffolds
+        # 2D layout: sfdp on the final (bridged) tree
         tree = igraph.Graph(n_all)
         if tree_edges:
             tree.add_edges(tree_edges)
@@ -1581,16 +1498,16 @@ class ChemSpace:
             if (
                 "scaffolds"
                 in method
-                in ["csn_scaffolds", "mst_scaffolds", "mst_scaffolds_knn"]
+                in ["csn_scaffolds", "mst_scaffolds"]
                 and scaffolds_index_order is False
             ):
                 self.scaffold_index_order, self.scaffold_index2order = (
                     self._arrange_by_scaffolds()
                 )
 
-                # mst_scaffolds_knn builds its own approximate kNN graph on the
+                # mst_scaffolds builds its own approximate kNN graph on the
                 # scaffold fingerprints - no full scaffold distance matrix needed
-                if method != "mst_scaffolds_knn":
+                if method != "mst_scaffolds":
                     try:
                         self._calculate_distance_matrix(
                             index_order=self.scaffold_index_order,
@@ -1660,9 +1577,7 @@ class ChemSpace:
                         "csn_weighted",
                         "csn_scaffolds",
                         "mst",
-                        "mst_knn",
                         "mst_scaffolds",
-                        "mst_scaffolds_knn",
                     ]
                     or self.add_edges
                 ):
@@ -2099,7 +2014,7 @@ if __name__ == "__main__":
         nargs="+",
         type=str,
         default="pca",
-        help="which method use for dimensional reduction (pca/mds/umap/flodr/tsne/csn/csn_scaffolds/nn/mst/mst_knn/mst_scaffolds/mst_scaffolds_knn)",
+        help="which method use for dimensional reduction (pca/mds/umap/flodr/tsne/csn/csn_scaffolds/nn/mst/mst_scaffolds)",
     )
     parser.add_argument(
         "-dws",
