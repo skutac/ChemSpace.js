@@ -189,6 +189,21 @@ METHODS = {
     },
 }
 
+# methods that lay out compounds together with scaffold pseudo-points
+SCAFFOLD_METHODS = ["csn_scaffolds", "mst_scaffolds"]
+
+# real-valued metrics supported by both NN-Descent (kNN graph) and
+# scipy.spatial.distance.cdist (component bridging) for MST on dense data
+DENSE_MST_METRICS = [
+    "euclidean",
+    "manhattan",
+    "chebyshev",
+    "cosine",
+    "correlation",
+    "braycurtis",
+    "canberra",
+]
+
 AVAILABLE_METRICS = [
     "Tanimoto",
     "Dice",
@@ -1109,13 +1124,36 @@ class ChemSpace:
         n = len(self.index_order)
         k = max(2, min(KNN, n))
 
-        if self.metric.lower() not in ["jaccard", "tanimoto"]:
-            print(
-                "WARNING: mst supports only the Tanimoto (Jaccard) metric,"
-                f" '{self.metric}' requested - using Jaccard."
+        # by="fps": Tanimoto on the sparse fingerprints; any other source
+        # (uploaded data, hybrid descriptors) uses the dense matrix passed in
+        # as `data` with a real-valued metric
+        use_fps = kwargs.get("by", "fps") == "fps"
+
+        if use_fps:
+            metric = "jaccard"
+
+            if self.metric.lower() not in ["jaccard", "tanimoto"]:
+                print(
+                    "WARNING: mst on fingerprints supports only the Tanimoto"
+                    f" (Jaccard) metric, '{self.metric}' requested - using Jaccard."
+                )
+        else:
+            metric = (
+                self.metric.lower()
+                if self.metric.lower() in DENSE_MST_METRICS
+                else "euclidean"
             )
 
-        if len(self.index2fpobj) == n:
+        def dist2sim(d):
+            # Jaccard distance -> Tanimoto similarity; other metrics -> 1/(1+d)
+            return 1.0 - d if use_fps else 1.0 / (1.0 + d)
+
+        if not use_fps:
+            fps_sparse = None
+            X = np.nan_to_num(np.asarray(data, dtype=np.float32))
+        elif any(index not in self.index2fpobj for index in self.index_order):
+            fps_sparse = sparse.csr_matrix(np.asarray(data, dtype=np.float32))
+        else:
             # build a sparse binary fingerprint matrix directly from the bit
             # vectors (avoids materializing the dense N x n_bits matrix)
             indptr = [0]
@@ -1136,17 +1174,15 @@ class ChemSpace:
                 ),
                 shape=(n, n_bits),
             )
-        else:
-            fps_sparse = sparse.csr_matrix(np.asarray(data, dtype=np.float32))
 
         print(
-            f"\nCalculating approximate kNN graph [NN-Descent, metric=jaccard, k={k}]: {n} compounds"
+            f"\nCalculating approximate kNN graph [NN-Descent, metric={metric}, k={k}]: {n} compounds"
         )
         start = time.time()
         knn_indices, knn_dists, _knn_search_index = nearest_neighbors(
-            fps_sparse,
+            fps_sparse if use_fps else X,
             k,
-            "jaccard",
+            metric,
             {},
             False,
             check_random_state(None),
@@ -1161,7 +1197,9 @@ class ChemSpace:
         cols = knn_indices.ravel()
         dists = knn_dists.ravel().astype(np.float64)
 
-        valid = (rows != cols) & (cols >= 0) & ~np.isnan(dists) & (dists < 1.0)
+        valid = (rows != cols) & (cols >= 0) & np.isfinite(dists)
+        if use_fps:
+            valid &= dists < 1.0
         rows, cols, dists = rows[valid], cols[valid], dists[valid]
 
         edge_lo = np.minimum(rows, cols)
@@ -1171,23 +1209,24 @@ class ChemSpace:
         unique_keys, first = np.unique(key[order], return_index=True)
         sel = order[first]
         edge_lo, edge_hi = edge_lo[sel], edge_hi[sel]
-        edge_sims = 1.0 - dists[sel]
+        edge_dists = dists[sel]
+        edge_sims = dist2sim(edge_dists)
 
         print(f"kNN graph: {len(edge_sims)} unique edges")
 
         start = time.time()
         g = igraph.Graph(n)
         g.add_edges(np.column_stack([edge_lo, edge_hi]).tolist())
-        g.es["weight"] = (1.0 - edge_sims).tolist()
+        g.es["weight"] = edge_dists.tolist()
         mst = g.spanning_tree(weights=g.es["weight"], return_tree=True)
         print("MST calculated:", round(time.time() - start, 2))
 
         membership = np.asarray(g.components().membership)
         n_components = int(membership.max()) + 1
 
-        key2sim = dict(zip(unique_keys.tolist(), edge_sims.tolist()))
+        key2dist = dict(zip(unique_keys.tolist(), edge_dists.tolist()))
         tree_edges = [tuple(map(int, e)) for e in mst.get_edgelist()]
-        tree_sims = [key2sim[min(u, v) * n + max(u, v)] for u, v in tree_edges]
+        tree_dists = [key2dist[min(u, v) * n + max(u, v)] for u, v in tree_edges]
 
         # bridge disconnected components by a second-level MST between
         # component representatives so that the result is a single tree
@@ -1199,42 +1238,50 @@ class ChemSpace:
             by_degree = np.argsort(-np.asarray(g.degree()), kind="stable")
             reps = by_degree[np.unique(membership[by_degree], return_index=True)[1]]
 
-            # exact pairwise Tanimoto similarities between the representatives
-            rep_fps = fps_sparse[reps].copy()
-            rep_fps.data[:] = 1.0
-            rep_sizes = np.asarray(rep_fps.sum(axis=1)).ravel()
+            if use_fps:
+                # exact pairwise Tanimoto distances between the representatives
+                rep_fps = fps_sparse[reps].copy()
+                rep_fps.data[:] = 1.0
+                rep_sizes = np.asarray(rep_fps.sum(axis=1)).ravel()
 
-            sim_blocks = []
-            block = 2000
+                sim_blocks = []
+                block = 2000
 
-            for i0 in range(0, n_components, block):
-                inter = (rep_fps[i0 : i0 + block] @ rep_fps.T).toarray()
-                union = rep_sizes[i0 : i0 + block, None] + rep_sizes[None, :] - inter
-                sim_blocks.append(
-                    np.divide(inter, union, out=np.zeros_like(inter), where=union > 0)
+                for i0 in range(0, n_components, block):
+                    inter = (rep_fps[i0 : i0 + block] @ rep_fps.T).toarray()
+                    union = rep_sizes[i0 : i0 + block, None] + rep_sizes[None, :] - inter
+                    sim_blocks.append(
+                        np.divide(inter, union, out=np.zeros_like(inter), where=union > 0)
+                    )
+
+                rep_dist = 1.0 - np.vstack(sim_blocks)
+            else:
+                # exact pairwise distances between the representatives
+                rep_dist = np.nan_to_num(
+                    distance.cdist(X[reps], X[reps], metric=metric), nan=1e6
                 )
-
-            rep_sim = np.vstack(sim_blocks)
 
             cu, cv = np.triu_indices(n_components, k=1)
             cg = igraph.Graph(n_components)
             cg.add_edges(np.column_stack([cu, cv]).tolist())
-            cg.es["weight"] = (1.0 - rep_sim[cu, cv]).tolist()
+            cg.es["weight"] = rep_dist[cu, cv].tolist()
             cmst = cg.spanning_tree(weights=cg.es["weight"], return_tree=True)
 
             for u, v in cmst.get_edgelist():
                 tree_edges.append((int(reps[u]), int(reps[v])))
-                tree_sims.append(float(rep_sim[u, v]))
+                tree_dists.append(float(rep_dist[u, v]))
 
             print("Components bridged:", round(time.time() - start, 2))
 
-        for (u, v), s in zip(tree_edges, tree_sims):
-            self.index2edges[u][v] = round(float(s), 2)
+        for (u, v), d in zip(tree_edges, tree_dists):
+            self.index2edges[u][v] = round(float(dist2sim(d)), 3)
+
+        self.link_params = {"metric": metric, "knn": k}
 
         # 2D layout: sfdp layout of the final (bridged) tree
         tree = igraph.Graph(n)
         tree.add_edges(tree_edges)
-        tree.es["weight"] = [round(1.0 - float(s), 5) for s in tree_sims]
+        tree.es["weight"] = [round(float(d), 5) for d in tree_dists]
 
         return sfdp_layout_mst(tree)
 
@@ -1442,6 +1489,8 @@ class ChemSpace:
         for (u, v), s in zip(tree_edges, tree_sims):
             self.index2edges[u][v] = round(float(s), 2) if s is not None else None
 
+        self.link_params = {"metric": "jaccard", "knn": KNN}
+
         # 2D layout: sfdp on the final (bridged) tree
         tree = igraph.Graph(n_all)
         if tree_edges:
@@ -1479,7 +1528,6 @@ class ChemSpace:
 
         similarity_threshold = float(similarity_threshold)
         bitvects = False
-        scaffolds_index_order = False
 
         if type(method) is not list:
             methods = [method]
@@ -1495,135 +1543,227 @@ class ChemSpace:
             self.add_edges = any([METHODS[m].get("edges", False) for m in methods])
 
         for method in methods:
+            # Scaffold methods lay out compounds + scaffold pseudo-points
+            # (self.index_order is extended by _arrange_by_scaffolds). Every
+            # other method works on the compound rows only - its input
+            # (fingerprints, self.data, distance matrix) has one row per
+            # compound - so it sees the compound order while it runs.
+            full_index_order = self.index_order
             if (
-                "scaffolds"
-                in method
-                in ["csn_scaffolds", "mst_scaffolds"]
-                and scaffolds_index_order is False
+                method not in SCAFFOLD_METHODS
+                and getattr(self, "compound_index_order", None) is not None
             ):
-                self.scaffold_index_order, self.scaffold_index2order = (
-                    self._arrange_by_scaffolds()
-                )
+                self.index_order = self.compound_index_order
 
-                # mst_scaffolds builds its own approximate kNN graph on the
-                # scaffold fingerprints - no full scaffold distance matrix needed
-                if method != "mst_scaffolds":
-                    try:
-                        self._calculate_distance_matrix(
-                            index_order=self.scaffold_index_order,
-                            index2order=self.scaffold_index2order,
-                            method=method,
+            try:
+                if method in SCAFFOLD_METHODS:
+                    # scaffolds are added once per ChemSpace, even when several
+                    # scaffold methods or arrange() calls use them
+                    if not getattr(self, "index2scaffold", None):
+                        self.scaffold_index_order, self.scaffold_index2order = (
+                            self._arrange_by_scaffolds()
                         )
-                    except Exception as e:
-                        print(e)
+
+                    # mst_scaffolds builds its own approximate kNN graph on the
+                    # scaffold fingerprints - no full scaffold distance matrix needed
+                    if method != "mst_scaffolds":
+                        try:
+                            self._calculate_distance_matrix(
+                                index_order=self.scaffold_index_order,
+                                index2order=self.scaffold_index2order,
+                                method=method,
+                            )
+                        except Exception as e:
+                            print(e)
+
+                        if self.add_edges:
+                            self._get_edges(
+                                similarity_threshold=similarity_threshold,
+                                knn=knn,
+                                index_order=self.scaffold_index_order,
+                                index2order=self.scaffold_index2order,
+                                method=method,
+                            )
+
+                    data = self.data
+
+                elif (by == "dm" or METHODS[method]["dm"]) and self.dist_matrix is False:
+                    if fps is None:
+                        fps = []
+                        for index in self.index_order:
+                            fps.append(self.index2fpobj[index])
+
+                        bitvects = True
+
+                    elif type(fps[0][1]) in [str, int] and not bitvects:
+                        self._convert_fps_to_bitvects(fps)
+                        bitvects = True
+
+                    self._calculate_distance_matrix()
 
                     if self.add_edges:
                         self._get_edges(
                             similarity_threshold=similarity_threshold,
                             knn=knn,
-                            index_order=self.scaffold_index_order,
-                            index2order=self.scaffold_index2order,
                             method=method,
                         )
 
-                data = self.data
+                    # dist_matrix = np.array([np.array(self.dist_matrix[index]) for index in self.index_order])
+                    data = self.dist_matrix
+                    by = "dm"
 
-            elif (by == "dm" or METHODS[method]["dm"]) and self.dist_matrix is False:
-                if fps is None:
-                    fps = []
-                    for index in self.index_order:
-                        fps.append(self.index2fpobj[index])
+                elif by in ["data", "fps"]:
+                    if by == "fps":
+                        if fps is None and len(self.index2fpobj):
+                            fps = []
 
-                    bitvects = True
+                            for index in self.index_order:
+                                fps.append(self.index2fpobj[index])
 
-                elif type(fps[0][1]) in [str, int] and not bitvects:
-                    self._convert_fps_to_bitvects(fps)
-                    bitvects = True
-
-                self._calculate_distance_matrix()
-
-                if self.add_edges:
-                    self._get_edges(
-                        similarity_threshold=similarity_threshold,
-                        knn=knn,
-                        method=method,
-                    )
-
-                # dist_matrix = np.array([np.array(self.dist_matrix[index]) for index in self.index_order])
-                data = self.dist_matrix
-                by = "dm"
-
-            elif by in ["data", "fps"]:
-                if by == "fps":
-                    if fps is None and len(self.index2fpobj):
-                        fps = []
-
-                        for index in self.index_order:
-                            fps.append(self.index2fpobj[index])
-
-                    data = np.array([np.array([int(b) for b in fp]) for fp in fps])
-                else:
-                    data = np.array([np.array(row) for row in self.data])
-
-            if method != "none":
-                print(f"Calculating {METHODS[method]['label']}...")
-                feature_names = [f"{METHODS[method]['dim_label']} [{by}] {i}" for i in [1, 2]]
-                coords = getattr(self, f"_{method}")(data, weights=weights)
-
-                if (
-                    method
-                    in [
-                        "csn",
-                        "csn_weighted",
-                        "csn_scaffolds",
-                        "mst",
-                        "mst_scaffolds",
-                    ]
-                    or self.add_edges
-                ):
-                    # if self.dist_matrix is False and self.edges in [False, []]:
-                    #     self._calculate_distance_matrix(similarity_threshold)
-
-                    # if self.edges in [False, []]:
-                    #     if knn is None:
-                    #         knn = len(self.index_order)
-                    #     self._get_edges(similarity_threshold=similarity_threshold, knn=knn)
-
-                    for cid, es in self.index2edges.items():
-                        if not self.chemical_space["points"][cid].get(
-                            self.KEYS.get("links", "links"), False
-                        ):
-                            self.chemical_space["points"][cid][
-                                self.KEYS.get("links", "links")
-                            ] = []
-
-                        for e, weight in es.items():
-                            self.chemical_space["points"][cid][
-                                self.KEYS.get("links", "links")
-                            ].append([e, weight])
-
-                index2coords = {
-                    index: coords[i] for i, index in enumerate(self.index_order)
-                }
-
-                for index, values in self.chemical_space["points"].items():
-                    if index in index2coords:
-                        point_features = self.chemical_space["points"][index][
-                            self.KEYS.get("features", "features")
-                        ]
-                        features = [
-                            round(index2coords[index][0], 5),
-                            round(index2coords[index][1], 5),
-                        ]
-                        features.extend(point_features)
-                        self.chemical_space["points"][index][
-                            self.KEYS.get("features", "features")
-                        ] = features
+                        data = np.array([np.array([int(b) for b in fp]) for fp in fps])
                     else:
-                        self.chemical_space["points"].pop(index, None)
+                        data = np.array([np.array(row) for row in self.data])
 
-                feature_names.extend(self.chemical_space.get("feature_names", []))
-                self.chemical_space["feature_names"] = feature_names
+                if method != "none":
+                    print(f"Calculating {METHODS[method]['label']}...")
+                    feature_names = [f"{METHODS[method]['dim_label']} [{by}] {i}" for i in [1, 2]]
+                    # every method gets its own edges: anything left over from a
+                    # previous method in this call must not leak into its link set
+                    self.index2edges = defaultdict(dict)
+                    self.link_params = {}
+                    coords = getattr(self, f"_{method}")(data, weights=weights, by=by)
+
+                    if METHODS[method].get("edges", False) and len(self.index2edges):
+                        self._store_link_set(
+                            method=method,
+                            by=by,
+                            dims=feature_names,
+                            params=dict(
+                                self.link_params,
+                                similarity_threshold=similarity_threshold
+                                if method in ["csn", "csn_scaffolds"]
+                                else None,
+                            ),
+                        )
+
+                    index2coords = {
+                        index: coords[i] for i, index in enumerate(self.index_order)
+                    }
+
+                    for index, values in self.chemical_space["points"].items():
+                        if index in index2coords:
+                            point_features = self.chemical_space["points"][index][
+                                self.KEYS.get("features", "features")
+                            ]
+                            features = [
+                                round(index2coords[index][0], 5),
+                                round(index2coords[index][1], 5),
+                            ]
+                            features.extend(point_features)
+                            self.chemical_space["points"][index][
+                                self.KEYS.get("features", "features")
+                            ] = features
+                        elif index in getattr(self, "index2scaffold", {}):
+                            # scaffold point on a compound layout: the mean
+                            # position of its compounds (as for the layouts
+                            # computed before the scaffolds were added)
+                            members = [
+                                index2coords[i]
+                                for i in self.scaffold2indexes[
+                                    self.index2scaffold[index]
+                                ]
+                                if i in index2coords
+                            ]
+                            features = [
+                                round(float(np.mean([c[0] for c in members])), 5)
+                                if members
+                                else None,
+                                round(float(np.mean([c[1] for c in members])), 5)
+                                if members
+                                else None,
+                            ]
+                            features.extend(
+                                self.chemical_space["points"][index][
+                                    self.KEYS.get("features", "features")
+                                ]
+                            )
+                            self.chemical_space["points"][index][
+                                self.KEYS.get("features", "features")
+                            ] = features
+                        else:
+                            self.chemical_space["points"].pop(index, None)
+
+                    feature_names.extend(self.chemical_space.get("feature_names", []))
+                    self.chemical_space["feature_names"] = feature_names
+            finally:
+                self.index_order = full_index_order
+
+    def _store_link_set(self, method, by, dims, params=None, label=None, set_id=None):
+        """Stores the current self.index2edges as a named link set.
+
+        Link sets live in the top-level "link_sets" object of the chemical
+        space, keyed by their id:
+
+            {"label": "MST [fps]", "method": "mst", "by": "fps",
+             "params": {...}, "dims": ["MST [fps] 1", "MST [fps] 2"],
+             "weight_label": "Similarity", "weighted": true,
+             "links": {"<point id>": [[<point id>, <weight>], ...]}}
+
+        "dims" are the feature names of the layout the set belongs to; several
+        sets may share the same dims. Every edge is stored once.
+
+        The layout methods fill self.index2edges with graph vertex
+        *positions* in self.index_order (the order the layout was computed
+        on), not point ids. The two differ as soon as index_order has gaps,
+        e.g. when a row with an empty structure is dropped, so positions are
+        translated to point ids here.
+        """
+        dim_label = METHODS[method]["dim_label"]
+        set_id = set_id or f"{method}|{by}"
+        label = label or f"{dim_label} [{by}]"
+        links = {}
+        weighted = False
+        pos2id = self.index_order
+
+        for pos, es in self.index2edges.items():
+            cid = pos2id[pos]
+            if cid not in self.chemical_space["points"]:
+                continue
+
+            items = []
+            for e_pos, weight in es.items():
+                e = pos2id[e_pos]
+                if e not in self.chemical_space["points"]:
+                    continue
+                if weight is not None:
+                    weighted = True
+                    weight = float(weight)
+                items.append([int(e), weight])
+
+            if items:
+                links[str(cid)] = items
+
+        link_sets = self.chemical_space.setdefault("link_sets", {})
+
+        # never overwrite an existing set (e.g. the same method run again on
+        # another data source or with other parameters)
+        base_id, suffix = set_id, 2
+        while set_id in link_sets:
+            set_id = f"{base_id}|{suffix}"
+            suffix += 1
+
+        link_sets[set_id] = {
+            "label": label,
+            "method": method,
+            "by": by,
+            "params": {k: v for k, v in (params or {}).items() if v is not None},
+            "dims": list(dims),
+            "weight_label": "Similarity",
+            "weighted": weighted,
+            "links": links,
+        }
+
+        return set_id
 
     def _arrange_by_scaffolds(self, align_by_scaffold=True):
         self.scaffold2indexes = {}
@@ -1670,6 +1810,7 @@ class ChemSpace:
                 self.scaffold2indexes[scaffold_smiles] = [index]
                 self.scaffold2index_orders[scaffold_smiles] = [i]
 
+        self.compound_index_order = list(self.index_order)
         index2order = {}
         index_order = []
         order = len(self.index_order)
